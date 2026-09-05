@@ -1,0 +1,3 @@
+# Dev / packaging tools. Runtime deps: pyproject.toml (kubernetes; optional [airflow]).
+# Usage: pip install -r requirements-dev.txt
+-e ".[dev]"

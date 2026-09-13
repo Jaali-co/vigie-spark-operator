@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -175,6 +176,31 @@ def test_build_spec_without_managed_by_omits_label():
     assert labels["dag_id"] == "my-dag"
 
 
+def test_executor_memory_limit_in_spec():
+    op = SparkK8sOperator(
+        task_id="spark_pi",
+        name="pi",
+        namespace="ns",
+        image="spark:3.5.1",
+        main_application_file="local:///x.py",
+        executor_memory="512m",
+        executor_memory_limit="1g",
+    )
+    spec = op._build_spark_app_spec(_ctx())
+    assert spec["spec"]["executor"]["memory"] == "512m"
+    assert spec["spec"]["executor"]["memoryLimit"] == "1g"
+    # Absent si non renseigné
+    op2 = SparkK8sOperator(
+        task_id="spark_pi",
+        name="pi",
+        namespace="ns",
+        image="spark:3.5.1",
+        main_application_file="local:///x.py",
+        executor_memory="512m",
+    )
+    assert "memoryLimit" not in op2._build_spark_app_spec(_ctx())["spec"]["executor"]
+
+
 def test_dry_run_returns_summary_without_k8s():
     op = SparkK8sOperator(
         task_id="spark_pi",
@@ -187,12 +213,14 @@ def test_dry_run_returns_summary_without_k8s():
         executor_instances=2,
         driver_memory="1g",
         executor_memory="2g",
+        executor_memory_limit="3g",
     )
     # dry_run ne doit pas appeler _load_kube
     op._load_kube = MagicMock(side_effect=AssertionError("k8s should not load"))
     summary = op.execute(_ctx())
     assert summary["driver"]["memory"] == "1g"
     assert summary["executor"]["instances"] == 2
+    assert summary["executor"]["memoryLimit"] == "3g"
     assert summary["labels"]["driver"]["dag_id"] == "my-dag"
     op._load_kube.assert_not_called()
 
@@ -217,3 +245,130 @@ def test_k8s_retry_gives_up_on_403():
     with pytest.raises(_ApiException) as ei:
         k8s_call_with_retry(forbidden, max_retries=3, base_delay=0.01)
     assert ei.value.status == 403
+
+
+def test_create_spark_app_uses_api_error_retries(monkeypatch):
+    """`api_error_retries` doit piloter le nombre de tentatives de l'appel de
+    création initiale du SparkApplication (k8s_call_with_retry dans
+    _create_spark_app), pas seulement la boucle de polling de statut."""
+    import vigie_spark_operator.retry as retry_mod
+
+    monkeypatch.setattr(retry_mod.time, "sleep", lambda *_a, **_k: None)
+
+    op = SparkK8sOperator(
+        task_id="spark_pi",
+        name="pi",
+        namespace="ns",
+        image="spark:3.5.1",
+        main_application_file="local:///x.py",
+        api_error_retries=7,
+    )
+    op._custom_api = MagicMock()
+
+    calls = {"n": 0}
+
+    def flaky(*_a, **_k):
+        calls["n"] += 1
+        if calls["n"] < 7:
+            raise _ApiException(status=429, reason="too many")
+        return {}
+
+    op._custom_api.create_namespaced_custom_object.side_effect = flaky
+
+    op._create_spark_app({"metadata": {"name": "pi"}})
+
+    assert calls["n"] == 7
+
+
+def test_create_spark_app_gives_up_after_api_error_retries(monkeypatch):
+    import vigie_spark_operator.retry as retry_mod
+
+    monkeypatch.setattr(retry_mod.time, "sleep", lambda *_a, **_k: None)
+
+    op = SparkK8sOperator(
+        task_id="spark_pi",
+        name="pi",
+        namespace="ns",
+        image="spark:3.5.1",
+        main_application_file="local:///x.py",
+        api_error_retries=2,
+    )
+    op._custom_api = MagicMock()
+    # 503 (pas 403/409/429/507) pour vérifier l'ApiException brute remontée
+    # par _create_spark_app une fois les tentatives épuisées (branche `else: raise`).
+    op._custom_api.create_namespaced_custom_object.side_effect = _ApiException(status=503, reason="unavailable")
+
+    with pytest.raises(_ApiException) as ei:
+        op._create_spark_app({"metadata": {"name": "pi"}})
+    assert ei.value.status == 503
+    assert op._custom_api.create_namespaced_custom_object.call_count == 2
+
+
+def _running_driver_pod(name="pi-driver"):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name, creation_timestamp=0),
+        status=SimpleNamespace(
+            phase="Running",
+            container_statuses=[
+                SimpleNamespace(
+                    name="spark-kubernetes-driver",
+                    state=SimpleNamespace(running=True, waiting=None, terminated=None),
+                )
+            ],
+        ),
+    )
+
+
+def _fake_log_response(sleep_s=0.005):
+    def stream():
+        # Simule un driver qui continue de logguer indéfiniment : sans la
+        # vérification de deadline, cette boucle ne se termine jamais.
+        while True:
+            time.sleep(sleep_s)
+            yield b"driver still running\n"
+
+    return SimpleNamespace(stream=stream)
+
+
+def test_run_job_stops_streaming_logs_once_timeout_job_elapses():
+    """Régression : un driver qui logue en continu au-delà de timeout_job ne
+    doit pas bloquer indéfiniment dans la lecture des logs — sans la
+    vérification de deadline dans la boucle `for line in logs.stream()`
+    (operator.py::_run_job), ce test ne terminerait jamais puisque le
+    générateur de logs ne s'arrête jamais de lui-même."""
+    op = SparkK8sOperator(
+        task_id="spark_pi",
+        name="pi",
+        namespace="ns",
+        image="spark:3.5.1",
+        main_application_file="local:///x.py",
+        timeout_pod_discovery=5,
+        timeout_pod_running=5,
+        timeout_job=0.05,
+        poll_interval=0.01,
+    )
+    driver_pod = _running_driver_pod()
+    core_api = MagicMock()
+    core_api.list_namespaced_pod.return_value = SimpleNamespace(items=[driver_pod])
+    core_api.read_namespaced_pod.return_value = driver_pod
+    core_api.read_namespaced_pod_log.return_value = _fake_log_response()
+    op._core_api = core_api
+
+    # Une fois sorti de la lecture des logs, le job est déjà "terminé" du
+    # point de vue de l'API — seul point sous test : y arrive-t-on ?
+    custom_api = MagicMock()
+    custom_api.get_namespaced_custom_object.return_value = {
+        "status": {"applicationState": {"state": "COMPLETED"}}
+    }
+    op._custom_api = custom_api
+
+    start = time.time()
+    result = op._run_job()
+    elapsed = time.time() - start
+
+    assert result == "COMPLETED"
+    assert elapsed < 2.0, (
+        f"_run_job() a pris {elapsed:.2f}s — la boucle de streaming des logs "
+        "semble ne jamais s'être arrêtée malgré le dépassement de timeout_job"
+    )
+    custom_api.get_namespaced_custom_object.assert_called()

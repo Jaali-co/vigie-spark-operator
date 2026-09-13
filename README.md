@@ -77,6 +77,7 @@ AF2 / AF3: the package selects `airflow.models` (AF2) or `airflow.sdk` (AF3) via
 | `driver_cores` / `driver_memory` | `1` / `"512m"` | Driver resources |
 | `driver_cores_request` | `"20m"` | K8s CPU request |
 | `executor_cores` / `executor_memory` | `1` / `"512m"` | Executor resources |
+| `executor_memory_limit` | `None` | Limit K8s mémoire executor (`memoryLimit` CR) |
 | `executor_cores_request` | `"400m"` | K8s CPU request |
 | `executor_instances` | `2` | Number of executors |
 | `service_account` | `"spark"` | Pod SA in the job namespace |

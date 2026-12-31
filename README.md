@@ -58,7 +58,7 @@ Disable context labels entirely: `inject_airflow_labels=False`.
 
 Preferred: bake the wheel into the worker image.
 
-Alternative: `_PIP_ADDITIONAL_REQUIREMENTS=vigie-spark-operator==0.1.2` (slower, less reproducible).
+Alternative: `_PIP_ADDITIONAL_REQUIREMENTS=vigie-spark-operator==0.2.0` (slower, less reproducible).
 
 AF2 / AF3: the package selects `airflow.models` (AF2) or `airflow.sdk` (AF3) via `compat.py`.
 
@@ -77,14 +77,14 @@ AF2 / AF3: the package selects `airflow.models` (AF2) or `airflow.sdk` (AF3) via
 | `driver_cores` / `driver_memory` | `1` / `"512m"` | Driver resources |
 | `driver_cores_request` | `"20m"` | K8s CPU request |
 | `executor_cores` / `executor_memory` | `1` / `"512m"` | Executor resources |
-| `executor_memory_limit` | `None` | Limit K8s mémoire executor (`memoryLimit` CR) |
+| `executor_memory_limit` | `None` | K8s memory limit of the executors (`memoryLimit`), e.g. `"2g"` |
 | `executor_cores_request` | `"400m"` | K8s CPU request |
 | `executor_instances` | `2` | Number of executors |
 | `service_account` | `"spark"` | Pod SA in the job namespace |
 | `spark_conf` | `{}` | Extra Spark conf |
 | `labels` / `env` / `jars` | `{}` / `{}` / `[]` | Merged labels, env vars, extra jars |
 | `pvc_configs` / `emptydir_configs` | `[]` | Volume mounts (`PvcConfig` / `EmptyDirConfig` or dicts) |
-| `run_as_user` / `fs_group` | `0` / `0` | Shared security context |
+| `run_as_user` / `fs_group` | `185` / `185` | User and group of the Spark pods (`spark` in the official images). `0` (root) must be asked for explicitly |
 | `allow_privilege_escalation` | `False` | Shared; optional `driver_*` / `executor_*` overrides |
 | `timeout_job` | `3600` | Job timeout (s); graceful delete then force-kill |
 | `timeout` | `None` | Legacy alias → sets `timeout_job` |

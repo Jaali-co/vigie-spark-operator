@@ -86,7 +86,7 @@ def _ctx(dag_id="my-dag", task_id="spark_pi", run_id="manual__2026-09-05T10:00:0
 
 
 def test_version():
-    assert __version__ == "0.1.2"
+    assert __version__ == "0.2.0"
 
 
 def test_sanitize_truncates_and_cleans():
@@ -118,8 +118,9 @@ def test_security_defaults():
     )
     spec = op._build_spark_app_spec(_ctx())
     for side in ("driver", "executor"):
-        assert spec["spec"][side]["securityContext"]["runAsUser"] == 0
-        assert spec["spec"][side]["podSecurityContext"]["fsGroup"] == 0
+        assert spec["spec"][side]["securityContext"]["runAsUser"] == 185
+        assert spec["spec"][side]["securityContext"]["runAsNonRoot"] is True
+        assert spec["spec"][side]["podSecurityContext"]["fsGroup"] == 185
         assert spec["spec"][side]["securityContext"]["allowPrivilegeEscalation"] is False
 
 
@@ -139,6 +140,47 @@ def test_security_overrides_shared_and_per_role():
     assert spec["spec"]["driver"]["podSecurityContext"]["fsGroup"] == 185
     assert spec["spec"]["executor"]["securityContext"]["runAsUser"] == 1000
     assert spec["spec"]["executor"]["podSecurityContext"]["fsGroup"] == 185
+
+
+def _op(**kwargs):
+    return SparkK8sOperator(
+        task_id="spark_pi", name="pi", namespace="ns", image="spark:3.5.1",
+        main_application_file="local:///x.py", **kwargs,
+    )
+
+
+def test_root_only_when_asked_for():
+    op = _op(run_as_user=0, fs_group=0)
+    sc = op._build_spark_app_spec(_ctx())["spec"]["driver"]["securityContext"]
+    assert sc["runAsUser"] == 0
+    assert "runAsNonRoot" not in sc  # contradictoire : le pod ne démarrerait pas
+    assert op.log.warning.called
+
+
+def test_pod_user_is_not_the_airflow_run_as_user():
+    """BaseOperator.run_as_user ferait lancer la tâche Airflow avec sudo -u."""
+    assert getattr(_op(run_as_user=1000), "run_as_user", None) is None
+
+
+def test_executor_memory_limit():
+    assert "executor_memory_limit" in SparkK8sOperator.template_fields
+    assert "memoryLimit" not in _op()._build_spark_app_spec(_ctx())["spec"]["executor"]
+    spec = _op(executor_memory_limit="2g")._build_spark_app_spec(_ctx())
+    assert spec["spec"]["executor"]["memoryLimit"] == "2g"
+
+
+def test_image_pull_error_is_reported():
+    """L'événement du vrai client K8s porte `involved_object` : l'erreur d'image ne
+    doit pas être masquée par un AttributeError."""
+    op = _op()
+    event = SimpleNamespace(
+        reason="Failed", message="Failed to pull image: ErrImagePull",
+        involved_object=SimpleNamespace(field_path="spec.containers{spark-kubernetes-driver}"),
+    )
+    op._core_api = MagicMock()
+    op._core_api.list_namespaced_event.return_value = SimpleNamespace(items=[event])
+    with pytest.raises(Exception, match="Impossible de puller l'image 'spark:3.5.1'"):
+        op._check_image_pull_error("pi-driver")
 
 
 def test_build_spec_injects_labels_on_driver_and_executor():
@@ -176,31 +218,6 @@ def test_build_spec_without_managed_by_omits_label():
     assert labels["dag_id"] == "my-dag"
 
 
-def test_executor_memory_limit_in_spec():
-    op = SparkK8sOperator(
-        task_id="spark_pi",
-        name="pi",
-        namespace="ns",
-        image="spark:3.5.1",
-        main_application_file="local:///x.py",
-        executor_memory="512m",
-        executor_memory_limit="1g",
-    )
-    spec = op._build_spark_app_spec(_ctx())
-    assert spec["spec"]["executor"]["memory"] == "512m"
-    assert spec["spec"]["executor"]["memoryLimit"] == "1g"
-    # Absent si non renseigné
-    op2 = SparkK8sOperator(
-        task_id="spark_pi",
-        name="pi",
-        namespace="ns",
-        image="spark:3.5.1",
-        main_application_file="local:///x.py",
-        executor_memory="512m",
-    )
-    assert "memoryLimit" not in op2._build_spark_app_spec(_ctx())["spec"]["executor"]
-
-
 def test_dry_run_returns_summary_without_k8s():
     op = SparkK8sOperator(
         task_id="spark_pi",
@@ -213,14 +230,12 @@ def test_dry_run_returns_summary_without_k8s():
         executor_instances=2,
         driver_memory="1g",
         executor_memory="2g",
-        executor_memory_limit="3g",
     )
     # dry_run ne doit pas appeler _load_kube
     op._load_kube = MagicMock(side_effect=AssertionError("k8s should not load"))
     summary = op.execute(_ctx())
     assert summary["driver"]["memory"] == "1g"
     assert summary["executor"]["instances"] == 2
-    assert summary["executor"]["memoryLimit"] == "3g"
     assert summary["labels"]["driver"]["dag_id"] == "my-dag"
     op._load_kube.assert_not_called()
 

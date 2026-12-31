@@ -3,6 +3,21 @@
 Format inspired by [Keep a Changelog](https://keepachangelog.com/).
 Semantic versioning.
 
+## [0.2.0] — 2026-12-31
+
+### Changed
+- Spark pods no longer run as root by default: `run_as_user` / `fs_group` are now
+  `185` / `185` (the `spark` user of the official images) with `runAsNonRoot`.
+  An image that needs root must set `run_as_user=0, fs_group=0` explicitly.
+- `run_as_user` is no longer stored as the Airflow `BaseOperator.run_as_user`
+  (which made Airflow start the task with `sudo -u`); read `pod_run_as_user`.
+
+### Added
+- `executor_memory_limit` (templated): K8s memory limit of the executors.
+
+### Fixed
+- Image pull errors are reported as such instead of an `AttributeError`.
+
 ## [0.1.2] — 2026-09-05
 
 ### Added

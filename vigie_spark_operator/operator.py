@@ -25,6 +25,10 @@ _NOISY_LOG_FRAGMENTS = (
 )
 
 
+# uid/gid « spark » des images officielles apache/spark.
+DEFAULT_SPARK_UID = 185
+
+
 class SparkK8sOperator(BaseOperator):
     """
     Soumet un SparkApplication via le Spark Operator K8s.
@@ -73,9 +77,9 @@ class SparkK8sOperator(BaseOperator):
         executor_memory_limit: str | None = None,
         executor_instances: int = 2,
         service_account: str = "spark",
-        # Security context — défauts historiques ; surchargeables.
-        run_as_user: int = 0,
-        fs_group: int = 0,
+        # Security context — utilisateur « spark » des images officielles, jamais root par défaut.
+        run_as_user: int = DEFAULT_SPARK_UID,
+        fs_group: int = DEFAULT_SPARK_UID,
         allow_privilege_escalation: bool = False,
         # Overrides optionnels par rôle (None → valeur partagée ci-dessus)
         driver_run_as_user: int | None = None,
@@ -123,7 +127,9 @@ class SparkK8sOperator(BaseOperator):
         self.executor_cores_request = executor_cores_request
         self.executor_instances = executor_instances
         self.service_account = service_account
-        self.run_as_user = run_as_user
+        # Pas `self.run_as_user` : pour Airflow, cet attribut de BaseOperator veut dire
+        # « lancer la tâche avec sudo -u ». Ici il s'agit de l'utilisateur des pods Spark.
+        self.pod_run_as_user = run_as_user
         self.fs_group = fs_group
         self.allow_privilege_escalation = allow_privilege_escalation
         self.driver_run_as_user = driver_run_as_user
@@ -215,7 +221,7 @@ class SparkK8sOperator(BaseOperator):
     def _security_for(self, role: str) -> tuple[dict[str, Any], dict[str, Any]]:
         """Retourne (podSecurityContext, securityContext) pour driver|executor."""
         if role == "driver":
-            run_as = self.driver_run_as_user if self.driver_run_as_user is not None else self.run_as_user
+            run_as = self.driver_run_as_user if self.driver_run_as_user is not None else self.pod_run_as_user
             fs_group = self.driver_fs_group if self.driver_fs_group is not None else self.fs_group
             allow_priv = (
                 self.driver_allow_privilege_escalation
@@ -223,17 +229,19 @@ class SparkK8sOperator(BaseOperator):
                 else self.allow_privilege_escalation
             )
         else:
-            run_as = self.executor_run_as_user if self.executor_run_as_user is not None else self.run_as_user
+            run_as = self.executor_run_as_user if self.executor_run_as_user is not None else self.pod_run_as_user
             fs_group = self.executor_fs_group if self.executor_fs_group is not None else self.fs_group
             allow_priv = (
                 self.executor_allow_privilege_escalation
                 if self.executor_allow_privilege_escalation is not None
                 else self.allow_privilege_escalation
             )
-        return (
-            {"fsGroup": int(fs_group)},
-            {"runAsUser": int(run_as), "allowPrivilegeEscalation": bool(allow_priv)},
-        )
+        security = {"runAsUser": int(run_as), "allowPrivilegeEscalation": bool(allow_priv)}
+        if int(run_as) == 0:
+            self.log.warning("Le pod Spark %s tournera en root (run_as_user=0 demandé par le DAG).", role)
+        else:
+            security["runAsNonRoot"] = True
+        return {"fsGroup": int(fs_group)}, security
 
     def _load_kube(self) -> None:
         try:
@@ -467,7 +475,12 @@ class SparkK8sOperator(BaseOperator):
 
     def _check_image_pull_error(self, pod_name: str) -> None:
         for ev in self._get_pod_events(pod_name):
-            if ev.reason in ("Failed", "BackOff") and getattr(ev.involvedObject, "field_path", None) == "spec.containers{spark-kubernetes-driver}":
+            # Le client Python expose `involved_object` (et non `involvedObject`).
+            involved = getattr(ev, "involved_object", None)
+            if (
+                ev.reason in ("Failed", "BackOff")
+                and getattr(involved, "field_path", None) == "spec.containers{spark-kubernetes-driver}"
+            ):
                 if any(kw in (ev.message or "") for kw in ("ImagePullBackOff", "ErrImagePull", "pull")):
                     raise Exception(f"Impossible de puller l'image '{self.image}' : {ev.message}")
 
